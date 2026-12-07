@@ -1,53 +1,37 @@
-import { initAuthCreds } from '@whiskeysockets/baileys'
-import { createClient } from '@supabase/supabase-js'
+import fs from 'fs'
+import path from 'path'
+import { useMultiFileAuthState } from '@whiskeysockets/baileys'
 
-export async function useSupabaseAuthState(supabase) {
+export async function useSupabaseAuthState(supabase){
+  const localDir = './auth_info'
+  const localFile = path.join(localDir, 'creds.json')
   const bucket = 'bot-auth'
-  const file = 'auth_info.json'
+  const remoteFile = 'creds.json'
 
-  // pastikan bucket ada (buat manual di Supabase Storage: bot-auth private)
-  let creds, keys = {}
+  if(!fs.existsSync(localDir)) fs.mkdirSync(localDir, { recursive: true })
 
-  // 1. Coba download dari Supabase
-  try {
-    const { data, error } = await supabase.storage.from(bucket).download(file)
-    if (!error && data) {
-      const json = JSON.parse(await data.text())
-      creds = json.creds
-      keys = json.keys || {}
+  // 1. Coba download dari Supabase -> tulis ke local
+  try{
+    const { data, error } = await supabase.storage.from(bucket).download(remoteFile)
+    if(!error && data){
+      const buf = Buffer.from(await data.arrayBuffer())
+      fs.writeFileSync(localFile, buf)
       console.log('✅ Auth dimuat dari Supabase')
     }
-  } catch(e) { console.log('Info load auth:', e.message) }
+  }catch(e){ console.log('Info load auth:', e.message) }
 
-  if (!creds) {
-    creds = initAuthCreds()
-    console.log('ℹ️ Auth baru dibuat')
-  }
+  const { state, saveCreds: originalSave } = await useMultiFileAuthState(localDir)
 
   const saveCreds = async () => {
-    try {
-      const payload = JSON.stringify({ creds, keys })
-      const blob = new Blob([payload], { type: 'application/json' })
-      await supabase.storage.from(bucket).upload(file, blob, { upsert: true, contentType: 'application/json' })
-      // console.log('💾 Auth disimpan ke Supabase')
-    } catch(e) { console.log('Gagal simpan auth:', e.message) }
+    await originalSave()
+    // 2. Upload balik ke Supabase biar tidak hilang saat Railway restart
+    try{
+      if(fs.existsSync(localFile)){
+        const buf = fs.readFileSync(localFile)
+        await supabase.storage.from(bucket).upload(remoteFile, buf, { upsert: true, contentType: 'application/json' })
+      }
+    }catch(e){ /* jangan crash kalau upload gagal */ }
   }
 
-  return {
-    state: {
-      creds,
-      keys: {
-        get: (type, ids) => {
-          const data = {}
-          for (const id of ids) if (keys[`${type}-${id}`]) data[id] = keys[`${type}-${id}`]
-          return data
-        },
-        set: (data) => {
-          for (const cat in data) for (const id in data[cat]) keys[`${cat}-${id}`] = data[cat][id]
-          saveCreds()
-        }
-      }
-    },
-    saveCreds
-  }
+  return { state, saveCreds }
 }
