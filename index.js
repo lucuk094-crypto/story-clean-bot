@@ -38,7 +38,18 @@ const PORT = process.env.PORT || 3000
 app.listen(PORT, ()=> console.log(`🌐 QR server jalan di port ${PORT} -> buka /qr untuk scan`))
 
 async function startBot(){
-  const { state, saveCreds } = await useMultiFileAuthState('./auth_info')
+  // Coba pakai Supabase untuk simpan auth (biar tidak hilang di Railway free tanpa Volume)
+  let state, saveCreds
+  try{
+    if(supabase){
+      const { useSupabaseAuthState } = await import('./supabase-auth.js')
+      const a = await useSupabaseAuthState(supabase)
+      state = a.state; saveCreds = a.saveCreds
+    } else throw new Error('no supabase')
+  }catch(e){
+    const a = await useMultiFileAuthState('./auth_info')
+    state = a.state; saveCreds = a.saveCreds
+  }
   const { version } = await fetchLatestBaileysVersion()
 
   const sock = makeWASocket({
