@@ -2,7 +2,8 @@ import makeWASocket, { useMultiFileAuthState, DisconnectReason, fetchLatestBaile
 import { createClient } from '@supabase/supabase-js'
 import dotenv from 'dotenv'
 import pino from 'pino'
-import qrcode from 'qrcode-terminal'
+import express from 'express'
+import QRCode from 'qrcode'
 
 dotenv.config()
 
@@ -13,12 +14,28 @@ const GROUP_INVITE = process.env.GROUP_INVITE || 'https://chat.whatsapp.com/E0x2
 
 if(!SUPABASE_URL || !SUPABASE_KEY){
   console.error('❌ SUPABASE_URL / SUPABASE_KEY belum diisi di .env')
-  process.exit(1)
+  // jangan exit, tetap jalan biar QR bisa dilihat
 }
 
-const supabase = createClient(SUPABASE_URL, SUPABASE_KEY)
+const supabase = SUPABASE_URL && SUPABASE_KEY ? createClient(SUPABASE_URL, SUPABASE_KEY) : null
 const CODE_RE = /\b[A-Z0-9]{6}-[A-Z0-9]{5}-[A-Z0-9]{5}\b/
 const delay = ms => new Promise(r=>setTimeout(r, ms))
+
+let lastQR = null
+let lastQRTime = 0
+
+// Web server kecil untuk menampilkan QR sebagai gambar (biar tidak berantakan di logs)
+const app = express()
+app.get('/', (req,res)=> res.send(`<h3>Story Clean Bot</h3><p>Status: ${lastQR ? 'Scan QR di /qr' : 'Menunggu...'} <a href="/qr">Lihat QR</a></p><p>Bot: +${BOT_NUMBER}</p>`))
+app.get('/qr', async (req,res)=>{
+  if(!lastQR) return res.send('<h3>QR belum tersedia, tunggu 10 detik dan refresh</h3><p>Jika sudah terhubung, QR akan hilang.</p>')
+  try{
+    const dataUrl = await QRCode.toDataURL(lastQR, { width: 300, margin: 1 })
+    res.send(`<div style="text-align:center;font-family:sans-serif"><h3>Scan QR ini dengan WA +${BOT_NUMBER}</h3><p>WA -> Perangkat Tertaut -> Tautkan Perangkat -> Scan</p><img src="${dataUrl}" style="border:1px solid #ddd"/><p><small>Berlaku 60 detik, refresh jika expired. QR terakhir: ${new Date(lastQRTime).toLocaleString('id-ID')}</small></p><meta http-equiv="refresh" content="15"><p><a href="/qr">Refresh</a></p></div>`)
+  }catch(e){ res.status(500).send('Gagal buat QR: '+e.message) }
+})
+const PORT = process.env.PORT || 3000
+app.listen(PORT, ()=> console.log(`🌐 QR server jalan di port ${PORT} -> buka /qr untuk scan`))
 
 async function startBot(){
   const { state, saveCreds } = await useMultiFileAuthState('./auth_info')
@@ -34,27 +51,30 @@ async function startBot(){
 
   sock.ev.on('creds.update', saveCreds)
 
-  // Pairing Code (tanpa scan QR) — hanya kalau belum terdaftar
+  // Pairing Code (opsional) - tetap coba kalau belum terdaftar
   if(!sock.authState.creds.registered){
     try{
       await delay(3000)
       const code = await sock.requestPairingCode(BOT_NUMBER)
       console.log(`\n========================================`)
       console.log(` 📱 Pairing Code untuk +${BOT_NUMBER}:  ${code}`)
-      console.log(` Buka HP -> WhatsApp -> Perangkat Tertaut -> Tautkan dengan nomor telepon`)
-      console.log(` Masukkan kode: ${code} (berlaku 60 detik, minta lagi jika expired)`)
+      console.log(` Alternatif: buka /qr di Railway URL untuk scan QR`)
       console.log(`========================================\n`)
     }catch(e){
-      console.log('Gagal minta pairing code, akan coba QR fallback:', e.message)
+      console.log('Pairing code gagal, pakai QR di /qr:', e.message)
     }
   }
 
   sock.ev.on('connection.update', async (u) => {
     const { connection, lastDisconnect, qr } = u
-    if(qr) { console.log('QR tersedia (alternatif scan):'); qrcode.generate(qr, {small:true}) }
+    if(qr){
+      lastQR = qr
+      lastQRTime = Date.now()
+      console.log('📱 QR baru tersedia! Buka https://'+process.env.RAILWAY_PUBLIC_DOMAIN+'/qr atau /qr di Railway untuk scan (jangan scan ASCII berantakan di logs)')
+    }
     if(connection === 'open'){
       console.log('✅ Bot terhubung sebagai', sock.user?.id)
-      // Auto join grup dari invite (hanya sekali, kalau sudah di dalam akan error tapi aman)
+      lastQR = null
       try{
         const inviteCode = GROUP_INVITE.split('chat.whatsapp.com/')[1].split('?')[0].split('/')[0]
         await sock.groupAcceptInvite(inviteCode)
@@ -74,15 +94,15 @@ async function startBot(){
       const text = m.message.conversation || m.message.extendedTextMessage?.text || m.message.imageMessage?.caption || m.message.videoMessage?.caption || ''
       const match = text.trim().toUpperCase().match(CODE_RE)
       if(!match) continue
-
       const code = match[0]
-      const from = m.key.remoteJid // id grup
+      const from = m.key.remoteJid
       const isGroup = from.endsWith('@g.us')
       if(!isGroup) continue
-
       console.log(`📩 Kode diterima: ${code} dari grup ${from}`)
-
-      // Cari di Supabase
+      if(!supabase){
+        await sock.sendMessage(from, { text: `❌ Supabase belum dikonfigurasi.\nKode ${code} diterima tapi file tidak bisa diambil.` }, { quoted: m })
+        continue
+      }
       const { data, error } = await supabase.from('jobs').select('*').eq('code', code).maybeSingle()
       if(error || !data){
         await sock.sendMessage(from, { text: `❌ Kode *${code}* tidak ditemukan / sudah expired.\nCoba upload ulang di web.` }, { quoted: m })
@@ -92,16 +112,12 @@ async function startBot(){
         await sock.sendMessage(from, { text: `⏰ Kode *${code}* sudah expired (30 menit).\nUpload ulang ya.` }, { quoted: m })
         continue
       }
-
-      // Kirim balik file sebagai Dokumen biar tetap HD (tidak dikompres WA)
       try{
         await sock.sendMessage(from, { text: `✅ Kode valid! Memproses *${code}*...\nFile: ${data.file_name}` }, { quoted: m })
-        // file_url adalah URL public Supabase Storage
         const fileUrl = data.file_url
-        // Baileys bisa kirim via URL langsung
         await sock.sendMessage(from, {
           document: { url: fileUrl },
-          mimetype: 'video/mp4', // WA akan deteksi otomatis, aman untuk foto juga
+          mimetype: 'video/mp4',
           fileName: data.file_name || `${code}.mp4`,
           caption: `✅ Story HD siap!\nKode: ${code}\nKirim sebagai dokumen agar tetap HD.`
         }, { quoted: m })
